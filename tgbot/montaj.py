@@ -94,6 +94,35 @@ def clips() -> list[Path]:
     return sorted((p for p in INBOX.glob("*") if p.is_file() and is_video(p)), key=lambda p: p.stat().st_mtime)
 
 
+def _phone_dirs() -> dict[str, Path]:
+    s = Path.home() / "storage"
+    return {"Kamera": s / "dcim" / "Camera", "Download": s / "downloads",
+            "Telegram": s / "shared" / "Android" / "media" / "org.telegram.messenger" / "Telegram" / "Telegram Video",
+            "Movies": s / "shared" / "Movies"}
+
+
+def phone_videos(limit: int = 10) -> list[Path]:
+    """Newest videos in the phone's camera, downloads, Telegram and Movies folders (not our own finished Reels)."""
+    gal = gallery_dir()
+    found = []
+    for d in _phone_dirs().values():
+        if d.is_dir():
+            try:
+                found += [p for p in d.iterdir() if p.is_file() and is_video(p) and not (gal and gal in p.parents)]
+            except OSError:
+                continue
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+
+
+def where(p: Path) -> str:
+    if p.parent.resolve() == INBOX.resolve():
+        return "inbox"
+    for label, d in _phone_dirs().items():
+        if d in p.parents or p.parent == d:
+            return label
+    return p.parent.name
+
+
 def safe_name(name: str) -> str:
     stem = re.sub(r"[^\w-]+", "_", Path(name).stem, flags=re.UNICODE).strip("_")[:40]
     return stem or datetime.now().strftime("clip_%Y%m%d_%H%M%S")
@@ -181,8 +210,13 @@ async def edit(src: Path, hint: str | None = None, progress=None) -> dict:
         out.mkdir(parents=True)
         cut, final, srt, cover = out / "cut.mp4", out / "edit.mp4", out / "captions.srt", out / "cover.jpg"
 
-        await say("✂️ 1/3 Pauzalar va «um/uh» kesilmoqda…")
-        c = await _step(REEL / "cut.py", str(src), str(cut), "--max", str(rules["max"]), "--pause", str(rules["pause"]))
+        opts = style()
+        mb = src.stat().st_size / 1048576
+        await say(f"✂️ 1/3 Kesish, rang, shovqin tozalash… ({mb:.0f} MB, telefonda bir necha daqiqa)")
+        args = ["--max", str(rules["max"]), "--pause", str(rules["pause"]), "--look", opts["look"],
+                "--zoom", str(opts["zoom"]), "--preset", opts["preset"], "--crf", str(opts["crf"])]
+        args += ["--denoise"] * opts["denoise"] + ["--stabilize"] * opts["stabilize"]
+        c = await _step(REEL / "cut.py", str(src), str(cut), *args)
         await say("💬 2/3 Subtitrlar yozilmoqda…")
         cap = await _step(REEL / "captions.py", str(cut), str(final), "--srt", str(srt), "--color", rules["color"],
                           "--words", str(rules["words"]), "--size", "56")
@@ -199,6 +233,9 @@ async def edit(src: Path, hint: str | None = None, progress=None) -> dict:
             f"- Edit length: {c.get('edit_seconds')} s\n"
             f"- Seconds removed: {c.get('removed_seconds')} s\n"
             f"- Fillers removed: {', '.join(c.get('fillers_removed') or []) or '-'}\n"
+            f"- Pauses cut: {c.get('pauses_cut')}\n"
+            f"- Effects: {', '.join(c.get('effects') or []) or '-'}\n"
+            f"- Source: {c.get('source')}\n"
             f"- Speech-to-text: {cap.get('engine')}\n"
             f"- Cover text: {cover_text}\n\n"
             f"## Transcript\n\n{transcript}\n", encoding="utf-8")
@@ -209,11 +246,63 @@ async def edit(src: Path, hint: str | None = None, progress=None) -> dict:
             moved = _unique(DONE / src.name)
             shutil.move(str(src), moved)
         send = await _telegram_copy(final)
-        return {"folder": str(out.relative_to(ROOT)), "edit": str(final), "send": str(send), "cover": str(cover),
-                "notes": str(out / "notes.md"), "title": title, "cover_text": cover_text,
-                "raw_seconds": c.get("raw_seconds"), "edit_seconds": c.get("edit_seconds"),
-                "removed_seconds": c.get("removed_seconds"), "engine": cap.get("engine"),
-                "frame_at": th.get("frame_at_seconds"), "raw_moved_to": str(moved.relative_to(ROOT)) if moved else None}
+        gallery = to_gallery(name, final, cover)
+        res = {"folder": str(out.relative_to(ROOT)), "edit": str(final), "send": str(send), "cover": str(cover),
+               "notes": str(out / "notes.md"), "title": title, "cover_text": cover_text, "hook": hook,
+               "raw_seconds": c.get("raw_seconds"), "edit_seconds": c.get("edit_seconds"),
+               "removed_seconds": c.get("removed_seconds"), "pauses_cut": c.get("pauses_cut"),
+               "fillers": len(c.get("fillers_removed") or []), "effects": c.get("effects") or [],
+               "words": cap.get("words"), "engine": cap.get("engine"), "size_mb": round(final.stat().st_size / 1048576, 1),
+               "frame_at": th.get("frame_at_seconds"), "gallery": gallery,
+               "raw_moved_to": str(moved.relative_to(ROOT)) if moved else None}
+        notify(res)
+        return res
+
+
+def style() -> dict:
+    """Look of the edit; .env can turn each part off (EDIT_LOOK=natural, EDIT_STABILIZE=0...)."""
+    phone = "com.termux" in os.getenv("PREFIX", "")
+    env = lambda k, d: os.getenv(k) or d          # an empty line in .env means "default"
+    return {"look": env("EDIT_LOOK", "cinematic"), "zoom": float(env("EDIT_ZOOM", "1.08")),
+            "denoise": env("EDIT_DENOISE", "1") == "1", "stabilize": env("EDIT_STABILIZE", "1") == "1",
+            "preset": env("EDIT_PRESET", "veryfast" if phone else "medium"),
+            "crf": int(env("EDIT_CRF", "20" if phone else "18"))}
+
+
+def gallery_dir() -> Path | None:
+    """Phone gallery folder (Movies/AI-team), if Termux storage access is set up (termux-setup-storage)."""
+    if os.getenv("GALLERY_DIR"):
+        return Path(os.environ["GALLERY_DIR"]).expanduser()
+    shared = Path.home() / "storage" / "shared"
+    return shared / "Movies" / "AI-team" if shared.exists() else None
+
+
+def to_gallery(name: str, final: Path, cover: Path) -> list[str]:
+    """Copy the Reel and its cover to the gallery and ask Android to index them. Returns the paths."""
+    d = gallery_dir()
+    if d is None:
+        return []
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M")
+        paths = [_unique(d / f"{name}_{stamp}_reel.mp4"), _unique(d / f"{name}_{stamp}_cover.jpg")]
+        shutil.copy2(final, paths[0])
+        shutil.copy2(cover, paths[1])
+    except OSError:
+        return []
+    if shutil.which("termux-media-scan"):
+        subprocess.run(["termux-media-scan", *map(str, paths)], capture_output=True, timeout=60)
+    return [str(p) for p in paths]
+
+
+def notify(res: dict) -> None:
+    """Android notification (Termux:API), so you know even when Telegram is closed. Silent if not available."""
+    if not shutil.which("termux-notification"):
+        return
+    where = "Galereya: Movies/AI-team" if res["gallery"] else res["folder"]
+    subprocess.run(["termux-notification", "--id", "ai-team-montaj", "--title", f"🎬 Reel tayyor: {res['title'][:40]}",
+                    "--content", f"{res['raw_seconds']} s → {res['edit_seconds']} s · {where}"],
+                   capture_output=True, timeout=30)
 
 
 def main(argv: list[str]) -> int:

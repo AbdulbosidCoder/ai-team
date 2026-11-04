@@ -53,7 +53,10 @@ def report(**kw):
     sys.stdout.flush()
 
 
-FILLERS = {"um", "uh", "erm", "er", "hmm", "ah", "uhm", "mm"}
+# filler sounds and words: English, Uzbek, Russian. A phrase made only of these is cut.
+FILLERS = {"um", "uh", "erm", "er", "hmm", "ah", "uhm", "mm", "mmm",
+           "e", "ee", "eee", "eh", "aa", "aaa", "anaqa", "haligi", "xullas",
+           "э", "ээ", "эээ", "эм", "мм", "ммм", "а", "аа", "ну", "типа", "короче", "вот", "значит"}
 
 
 def whisper_cpp():
@@ -120,13 +123,14 @@ class STT:
         return st.result.text.strip()
 
 
-KEEP = {"okay", "ok", "yes", "yeah", "no", "so", "right", "wow", "hi", "hey", "go", "now"}
+KEEP = {"okay", "ok", "yes", "yeah", "no", "so", "right", "wow", "hi", "hey", "go", "now",
+        "ha", "yo'q", "mayli", "rahmat", "да", "нет", "ок", "привет"}
 
 
 def only_fillers(text, seconds=None):
     """True for "um", "uh"... A lone sound shorter than 0.55 s that is not a real short word counts too:
     small models often write a stray "um" as "armed" or "1"."""
-    words = [re.sub(r"[^a-z]", "", w.lower()) for w in text.split()]
+    words = [re.sub(r"[^\w']", "", w.lower()) for w in text.split()]
     words = [w for w in words if w]
     if seconds is not None and seconds < 0.55 and len(words) <= 1 and not (words and words[0] in KEEP):
         return True

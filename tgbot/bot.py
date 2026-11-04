@@ -71,9 +71,10 @@ Content:
 /plan <mavzu> [kunlar] — content plan (masalan: /plan qahvaxona 14)
 
 Montaj (Android telefonda):
-• botga video yuboring (20 MB gacha) — pauzalar kesiladi, subtitr + muqova, tayyor Reel qaytadi
+• botga video yuboring (istalgan hajm; sifat uchun «fayl» qilib yuboring) — pauza va «ee/um» kesiladi,
+  titrash tekislanadi, kinematik rang, shovqin tozalanadi, subtitr + muqova; Reel galereyaga saqlanadi
   (video izohi = sarlavha / muqova matni)
-/edit — inbox/ dagi kliplar; /edit 1 — montaj; /edit ~/storage/downloads/v.mp4 — katta fayl
+/edit — Kamera, Download va inbox dagi videolar; /edit 1 — montaj
 
 Avtomatlashtirish:
 /every <daily|weekdays|mon,tue..> <HH:MM> <vazifa> — takrorlanuvchi vazifa
@@ -544,9 +545,42 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024   # Bot API: getFile works up to 20 MB
 
 
+def _fmt_s(x) -> str:
+    x = float(x or 0)
+    return f"{int(x // 60)}:{int(x % 60):02d}" if x >= 60 else f"{x:.0f} s"
+
+
+EFFECT_UZ = {"stabilize": "titrash tekislandi", "cinematic": "kinematik rang", "natural": "rang to'g'rilandi",
+             "denoise": "shovqin tozalandi"}
+
+
+def edit_summary(res: dict) -> str:
+    fx = [EFFECT_UZ.get(e, "zoom (jump cut)" if e.startswith("punch-in") else e) for e in res["effects"]]
+    lines = [
+        f"✅ Reel tayyor: «{res['title']}»",
+        f"⏱ {_fmt_s(res['raw_seconds'])} → {_fmt_s(res['edit_seconds'])} (−{_fmt_s(res['removed_seconds'])}): "
+        f"{res['pauses_cut']} ta pauza" + (f", {res['fillers']} ta «ee/um»" if res["fillers"] else "") + " kesildi",
+    ]
+    if fx:
+        lines.append("🎨 " + ", ".join(fx))
+    lines.append(f"💬 Subtitr: {res['words']} so'z · 🖼 Muqova: {res['cover_text']}")
+    if res.get("hook"):
+        lines.append(f"🪝 Hook: «{res['hook'][:120]}»")
+    if res["gallery"]:
+        lines.append(f"📱 Galereyaga saqlandi: Movies/AI-team/{Path(res['gallery'][0]).name} ({res['size_mb']} MB)")
+    else:
+        lines.append(f"📁 Telefonda: {res['folder']}/edit.mp4 ({res['size_mb']} MB). "
+                     "Galereyaga saqlash uchun Termux'da bir marta: termux-setup-storage")
+    if res["send"] != res["edit"]:
+        lines.append("ℹ️ Telegramga 720p nusxa yuborildi (50 MB cheklovi); asl 1080p fayl galereyada.")
+    lines.append("Hech narsa joylanmadi — ko'rib chiqib, o'zingiz post qiling.")
+    return "\n".join(lines)
+
+
 async def _run_edit(msg, src: Path, hint: str | None) -> None:
-    """Edit in the background and send the result back to the same chat."""
+    """Edit in the background, save to the gallery and send the result back to the same chat."""
     status = await msg.reply_text("⏳ Montaj navbatga qo'yildi…")
+    started = datetime.now()
 
     async def progress(text):
         try:
@@ -560,17 +594,36 @@ async def _run_edit(msg, src: Path, hint: str | None) -> None:
         log.exception("montaj failed")
         await status.edit_text(f"❌ Montaj xatosi: {str(e)[:900]}")
         return
-    caption = (f"🎬 {res['title']}\n"
-               f"⏱ {res['raw_seconds']} s → {res['edit_seconds']} s (−{res['removed_seconds']} s)\n"
-               f"🖼 Muqova: {res['cover_text']}\n📁 {res['folder']}/")
-    await status.edit_text("📤 Yuborilmoqda…")
-    with open(res["cover"], "rb") as f:
-        await msg.reply_photo(f, caption="Muqova (cover)", read_timeout=120, write_timeout=120)
-    with open(res["send"], "rb") as f:
-        await msg.reply_video(f, caption=caption[:1000], supports_streaming=True, width=1080, height=1920,
-                              read_timeout=600, write_timeout=600)
-    note = "" if res["send"] == res["edit"] else "\n(Telegram uchun 720p nusxa; asl 1080p fayl telefonda)"
-    await status.edit_text("✅ Tayyor. Hech narsa joylanmadi — tekshirib, o'zingiz post qiling." + note)
+    took = (datetime.now() - started).total_seconds()
+    await status.edit_text(f"📤 Yuborilmoqda… (montaj {_fmt_s(took)} davom etdi)")
+    try:
+        with open(res["cover"], "rb") as f:
+            await msg.reply_photo(f, caption="🖼 Muqova (cover)", read_timeout=120, write_timeout=120)
+        with open(res["send"], "rb") as f:
+            await msg.reply_video(f, caption=f"🎬 {res['title']}"[:1000], supports_streaming=True, width=1080, height=1920,
+                                  read_timeout=900, write_timeout=900)
+    except Exception as e:  # noqa: BLE001  the edit is saved anyway; say where
+        log.exception("sending the edit failed")
+        await msg.reply_text(f"⚠️ Telegramga yuborib bo'lmadi ({str(e)[:200]}), lekin fayl saqlandi.")
+    await status.edit_text(edit_summary(res))
+
+
+async def _download_big(msg, context, media, dst: Path) -> bool:
+    """Videos over 20 MB: the Bot API can't fetch them, so your own account (userbot, MTProto) downloads it."""
+    if not userbot.configured():
+        await msg.reply_text(
+            f"📦 Video {media.file_size / 1048576:.0f} MB — bot faqat 20 MB gacha yuklab oladi.\n"
+            "Katta videolar uchun Telegram akkauntingizni ulang (bir marta): python3 tgbot/userbot.py login\n"
+            "Yoki videoni Galereya/Download dan tanlang: /edit")
+        return False
+    me = await context.bot.get_me()
+    status = await msg.reply_text(f"📥 Katta video ({media.file_size / 1048576:.0f} MB) akkauntingiz orqali yuklanmoqda…")
+    res = await run_userbot("download", "--chat", f"@{me.username}", "--size", str(media.file_size), "--out", str(dst))
+    if not res.get("ok"):
+        await status.edit_text(f"❌ Yuklab bo'lmadi: {res.get('error')}")
+        return False
+    await status.edit_text("📥 Yuklandi.")
+    return True
 
 
 async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -582,22 +635,20 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("🎬 Montaj bu qurilmada ishlamaydi: " + problem)
         return
     media = msg.video or msg.document
-    if media.file_size and media.file_size > TG_DOWNLOAD_LIMIT:
-        await msg.reply_text(
-            f"📦 Video {media.file_size / 1048576:.0f} MB — Telegram botga faqat 20 MB gacha yuklab olishga ruxsat beradi.\n"
-            "Videoni telefondagi Download papkasiga saqlang va yozing:\n/edit ~/storage/downloads/<fayl>.mp4\n"
-            "yoki /edit — inbox/ dagi kliplar ro'yxati.")
-        return
     name = getattr(media, "file_name", None) or f"tg_{msg.date.astimezone(TZ):%Y%m%d_%H%M%S}.mp4"
     montaj.INBOX.mkdir(parents=True, exist_ok=True)
     dst = montaj._unique(montaj.INBOX / (montaj.safe_name(name) + (Path(name).suffix.lower() or ".mp4")))
-    tg_file = await media.get_file()
-    await tg_file.download_to_drive(dst)
+    if media.file_size and media.file_size > TG_DOWNLOAD_LIMIT:
+        if not await _download_big(msg, context, media, dst):
+            return
+    else:
+        tg_file = await media.get_file()
+        await tg_file.download_to_drive(dst)
     context.application.create_task(_run_edit(msg, dst, msg.caption))
 
 
 async def cmd_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/edit — list clips in inbox/; /edit 2 or /edit <file or path> [| cover text] — edit one."""
+    """/edit — clips in inbox/ and the newest videos on the phone; /edit 2 or /edit <path> [| cover text] — edit one."""
     if not await guard(update):
         return
     msg = update.effective_message
@@ -608,17 +659,17 @@ async def cmd_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     arg = " ".join(context.args or [])
     target, _, hint = arg.partition("|")
     target, hint = target.strip(), hint.strip() or None
-    found = montaj.clips()
+    found = montaj.clips() + montaj.phone_videos()
     if not target:
         if not found:
-            await msg.reply_text("📭 inbox/ bo'sh. Botga video yuboring (20 MB gacha) yoki:\n/edit ~/storage/downloads/video.mp4")
+            await msg.reply_text("📭 Video topilmadi. Botga video yuboring yoki Termux'da bir marta: termux-setup-storage")
             return
-        lines = [f"{i}. {p.name} ({p.stat().st_size / 1048576:.0f} MB)" for i, p in enumerate(found, 1)]
-        await msg.reply_text("🎞 inbox/ dagi kliplar:\n" + "\n".join(lines) +
+        lines = [f"{i}. {montaj.where(p)} · {p.name[:40]} ({p.stat().st_size / 1048576:.0f} MB)" for i, p in enumerate(found, 1)]
+        await msg.reply_text("🎞 Videolar:\n" + "\n".join(lines) +
                              "\n\nMontaj: /edit 1   (muqova matni bilan: /edit 1 | UCH SO'Z MATN)")
         return
     if target.isdigit() and 1 <= int(target) <= len(found):
-        src = found[int(target) - 1]
+        src = montaj.take_in(found[int(target) - 1])
     else:
         p = Path(target).expanduser()
         p = p if p.is_absolute() else (montaj.INBOX / target if (montaj.INBOX / target).exists() else montaj.ROOT / target)

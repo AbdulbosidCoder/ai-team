@@ -13,6 +13,8 @@ Commands (each prints one JSON line):
     python3 tgbot/userbot.py search "<text>" [--chat <chat>] [--limit 20]
     python3 tgbot/userbot.py sync [--per-chat 100] [--days 7] save new messages to inbox/telegram for the timetable;
                                                               card notifications (HUMO, CardXabar...) go to expenses
+    python3 tgbot/userbot.py download --chat @your_bot --size <bytes> --out inbox/clip.mp4
+                                                              big video you sent to the bot (the bot calls this)
 
 The session file is a full login to your account: it lives in .secrets/ (git-ignored, mode 600). Never share it.
 To log out: Telegram -> Settings -> Devices -> end the "ai-team" session.
@@ -167,6 +169,23 @@ async def cmd_search(a) -> None:
     out(ok=True, query=a.query, messages=msgs)
 
 
+async def cmd_download(a) -> None:
+    """Download a video you sent to the bot, through your account: no 20 MB Bot API limit (up to 2 GB).
+    The message is found in your chat with the bot by its file size (newest first)."""
+    c = await connected()
+    ent = await c.get_entity(a.chat)
+    for m in [m async for m in c.iter_messages(ent, limit=a.scan)]:
+        if m.file and m.file.size == a.size:
+            dst = Path(a.out)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            path = await c.download_media(m, file=str(dst))
+            await c.disconnect()
+            out(ok=True, path=str(path), size=m.file.size, name=m.file.name)
+            return
+    await c.disconnect()
+    raise SystemExit(f"{a.chat} chatida {a.size} baytli video topilmadi")
+
+
 def _load_state() -> dict:
     try:
         return json.loads(STATE.read_text(encoding="utf-8"))
@@ -232,8 +251,11 @@ def main(argv: list[str]) -> None:
     p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--chat"); p.add_argument("--limit", type=int, default=20)
     p = sub.add_parser("sync"); p.add_argument("--per-chat", type=int, default=100); p.add_argument("--days", type=int, default=7)
     p.add_argument("--dialogs", type=int, default=150)
+    p = sub.add_parser("download"); p.add_argument("--chat", required=True); p.add_argument("--size", type=int, required=True)
+    p.add_argument("--out", required=True); p.add_argument("--scan", type=int, default=30)
     a = ap.parse_args(argv)
-    fn = {"login": cmd_login, "chats": cmd_chats, "read": cmd_read, "search": cmd_search, "sync": cmd_sync}[a.cmd]
+    fn = {"login": cmd_login, "chats": cmd_chats, "read": cmd_read, "search": cmd_search, "sync": cmd_sync,
+          "download": cmd_download}[a.cmd]
     with one_at_a_time():
         try:
             asyncio.run(fn(a))
